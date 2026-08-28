@@ -1,0 +1,107 @@
+spec:
+  backend:
+    kind: openai_http
+    target: http://172.22.13.110:8000
+    # 必須與 GPU 主機上 `vllm serve <MODEL_TAG>` 的名稱完全一致。
+    model: Qwen/Qwen3-VL-2B-Instruct
+    # VLM 的圖片一律走 chat/completions 的 multimodal content 格式。
+    # 這是 openai_http 的預設值，寫出來只是為了明示。
+    request_format: /v1/chat/completions
+
+  profile:
+    kind: concurrent
+    streams: [1, 5, 10]
+    #streams: [1, 50, 100, 300, 500]
+
+  # ⚠️ data 是一個「清單」。同時列出多個來源時 guidellm 會把它們一起載入並
+  #    逐列配對，任何一個來源讀不到檔案就會整列被丟棄。
+  #    以下三個方案「只能啟用一個」，切換時務必把其他兩個完整註解掉，
+  #    並同步改下方 data_column_mapper 的欄位名稱。
+  data:
+    # ── 方案 B（目前啟用）：HuggingFace 上「圖片已內嵌」的資料集 ───────────
+    #   圖片存在 parquet 內，datasets 會自動下載到 ~/.cache/huggingface，
+    #   完全不必自己準備任何圖檔。搭配 text_column: question / image_column: image。
+    - kind: huggingface
+      source: lmms-lab/MMBench_EN
+      load_kwargs:
+        split: test
+
+    # ── 方案 C：ShareGPT4V-100K，10 萬筆「單張圖 + 一問一答」的圖像描述資料 ──
+    #   JSON 內的 image 欄位只是「相對路徑字串」，圖檔必須另外備妥，
+    #   且路徑相對於執行 benchmark-run.sh 的當前目錄解析。
+    #   搭配 text_column: conversations / image_column: image。
+    #- kind: json_file
+    #  path: sharegpt4v_instruct_gpt4-vision_cap100k.json
+    #  load_kwargs:
+    #    split: train
+
+    # ── 方案 A：完全離線，由 guidellm 即時合成圖片 ────────────────────────
+    #   缺點是沒有文字 prompt（只送圖），內容是漸層/雜訊而非真實照片。
+    #   搭配 column_mappings 只留 image_column: image。
+    #- kind: synthetic_image
+    #  resolution: 720p          # 或用 width/height 指定；也支援 aspect_ratio
+    #  content: gradient         # gradient | noise | solid | checkerboard
+    #  format: jpeg
+    #  jpeg_quality: 85
+    #  images_per_request: 1
+    #  output_tokens: 256
+
+  data_column_mapper:
+    kind: generative_column_mapper
+    # 重要：只要有寫 column_mappings，就會「整組取代」內建的預設猜測名單，
+    # 而不是合併。所以 text_column 與 image_column 兩個都必須列出來，
+    # 少寫 image_column 的話圖片會被直接忽略、退化成純文字壓測。
+    # 欄位名稱必須對應上方啟用的那個資料集：
+    #   方案 B → text_column: question / image_column: image
+    #   方案 C → text_column: conversations / image_column: image
+    column_mappings:
+      text_column: question
+      image_column: image
+
+  data_preprocessors:
+    - kind: tool_calling_message_extractor
+    # encode_media 才是 VLM 真正生效的那一步：把 image 欄位（本機路徑 / URL /
+    # bytes / PIL / HF Image）讀進來、縮放、轉成 base64 data URI。
+    - kind: encode_media
+      image_kwargs:
+        # 把最長邊限制在 512px。強烈建議設定：Qwen-VL 這類動態解析度模型會依
+        # 圖片大小決定 image token 數，不設限的話每筆請求的 prefill 量差異極大，
+        # 併發之間就失去可比性。拿掉這行則使用原生解析度。
+        max_size: 512
+        # 其餘可用參數（皆為選填）：width / height（強制尺寸）、
+        # max_width / max_height（分別限制）、
+        # encode_type: base64（預設，由 client 編碼）或 url（只有輸入本身是
+        # URL 時可用，改由 server 自己去抓圖，且此時不可縮放）。
+        # 注意：這裡「不支援」format / quality，輸出固定是 JPEG。
+
+  data_loader:
+    kind: pytorch
+    # prompt 池要比 max_requests 大，避免重複送同一張圖而吃到 prefix cache。
+    samples: 100
+    # 預設 shuffle: false + seed 42，確保每次跑到的是同一批圖，前後可比較。
+    num_workers: 0
+
+  constraints:
+    # 每個併發等級各自套用。要讓 streams: 10 真的壓滿 10 個併發，
+    # count 至少要是最大併發數的數倍，否則請求還沒鋪滿就結束了。
+    - kind: max_requests
+      count: 50
+    # VLM 單筆請求（圖片編碼 + 視覺 prefill）比純文字慢得多，逾時要放寬。
+    - kind: max_duration
+      seconds: 120
+    - kind: over_saturation
+      mode: enforce
+      # 視覺 prefill 本來就慢，門檻拉高避免誤判過載而提前中止。
+      minimum_ttft: 10
+
+  outputs:
+    - kind: json
+      path: results/vlm.json
+    - kind: yaml
+      path: results/vlm.yaml
+    - kind: csv
+      path: results/vlm.csv
+    - kind: html
+      path: results/vlm.html
+    - kind: plot
+      path: results/vlm.png

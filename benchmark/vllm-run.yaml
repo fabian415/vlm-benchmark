@@ -1,0 +1,42 @@
+# 伺服器的 port number。
+port: 8000
+
+# 資料並行組的數量。
+# MoE 層將根據張量、預先填充上下文和資料並行大小的乘積進行分片。
+data-parallel-size: 1
+
+# 張量平行的數量。
+# 按「內部矩陣」切分模型」，降低單一請求的延遲，適合單機多卡。
+tensor-parallel-size: 1
+
+# 用於模型執行時的 GPU 記憶體比例，取值範圍為 0 到 1。
+# 例如，值為 0.5 表示 GPU 記憶體利用率為 50%。如果未指定，則使用預設值 0.92。
+# 此限制為單一實例的限制，僅適用於目前 vLLM 實例。即使在同一 GPU 上運行著另
+# 一個 vLLM 實例，也無關緊要。例如，如果在同一 GPU 上執行兩個 vLLM 實例，
+# 則可以將每個實例的 GPU 記憶體使用率設定為 0.5。
+gpu-memory-utilization: 0.5
+
+# 單一請求可用的最大 context 長度（prompt + 生成，單位為 token）。
+# 不設定的話會沿用模型 config 的上限，Qwen3-VL 系列是 262144 (256K)，
+# 光是「保證能服務一筆滿長度請求」就需要 28 GiB KV cache，啟動時會直接
+# 報 "To serve at least one request with the model's max seq len ..." 而失敗。
+# 本 benchmark 的圖片已在 client 端縮到最長邊 512px（約數百個 image token），
+# 加上文字 prompt 與輸出也遠低於 32K，因此設 32768 綽綽有餘，
+# 對應的 KV cache 需求約 3.5 GiB。
+# 若之後要拉高併發（streams 到數百），可再往下調到 8192 換取更多併發空間。
+max-model-len: 32768
+
+# 用於量化權重的方法。
+# 如果為 `None`，首先檢查模型設定檔中的 `quantization_config` 屬性。如果該屬性
+# 也為 `None`，則假定模型權重未量化，並使用 `dtype` 屬性確定權重的資料類型。
+quantization: None
+
+# 管道 (pipeline) 的併行數量。
+# 按「前後層數」切分模型，適合跨機器或擴展極大規模推論。
+pipeline-parallel-size: 1
+
+# 要執行多少個 API 伺服器程序。
+# 如果未指定，預設使用 `data-parallel-size` 的值。
+#api-server-count: 1
+
+

@@ -1,0 +1,45 @@
+spec:
+  backend:
+    kind: openai_http
+    target: http://172.22.13.110:8000
+    model: Qwen/Qwen3-0.6B
+  profile:
+    kind: concurrent
+    streams: [1, 5, 10]
+    #streams: [1, 50, 100, 300, 500]
+  data:
+    - kind: json_file
+      path: ShareGPT_V3_unfiltered_cleaned_split.json
+      load_kwargs:
+        split: train
+  data_column_mapper:
+    kind: generative_column_mapper
+    column_mappings:
+      text_column: conversations
+  data_preprocessors:
+    - kind: tool_calling_message_extractor
+    - kind: encode_media
+  data_loader:
+    kind: pytorch
+    samples: 50
+    num_workers: 0
+  constraints:
+    - kind: max_requests
+      count: 5
+    - kind: max_duration
+      seconds: 30
+    - kind: over_saturation
+      mode: enforce
+      minimum_ttft: 5
+  outputs:
+    - kind: json
+      path: results/llm.json
+    - kind: yaml
+      path: results/llm.yaml
+    - kind: csv
+      path: results/llm.csv
+    - kind: html
+      path: results/llm.html
+    - kind: plot
+      path: results/llm.png
+
