@@ -7,11 +7,28 @@ spec:
     # VLM 的圖片一律走 chat/completions 的 multimodal content 格式。
     # 這是 openai_http 的預設值，寫出來只是為了明示。
     request_format: /v1/chat/completions
+    # ⚠️ 必設。不設的話模型可能陷入退化性重複迴圈，一路生到 context 上限
+    #    （前一輪實測有請求吐出 32677 tokens、單筆吃掉 260 秒），
+    #    整份統計的 mean 與吞吐量會全部被那一兩筆汙染。
+    #    封頂 256 後單筆最長約 30ms + 256×6ms ≈ 1.6s，各併發等級才可比。
+    max_tokens: 512
+    extras:
+      # body 內容會被 merge 進 HTTP request body，用來帶 sampling 參數。
+      body:
+        # 從源頭抑制重複迴圈，而不是只靠 max_tokens 硬砍。
+        repetition_penalty: 1.05
 
   profile:
     kind: concurrent
     streams: [1, 5, 10]
     #streams: [1, 50, 100, 300, 500]
+    # vLLM 第一批請求會吃到一次性冷啟動（CUDA graph / kernel 預熱）。
+    # 前一輪 streams: 10 的頭 10 筆 TTFT 全是 ~3123ms，之後穩定在 ~30ms，
+    # 佔了 50 筆樣本的 20%，把 mean TTFT 推到 588ms、p95 推到 3125ms。
+    # 這段時間的請求照跑，但不列入統計。
+    # 結構為 {percent, value, mode}。
+    warmup:
+      percent: 0.15
 
   # ⚠️ data 是一個「清單」。同時列出多個來源時 guidellm 會把它們一起載入並
   #    逐列配對，任何一個來源讀不到檔案就會整列被丟棄。
@@ -77,21 +94,26 @@ spec:
   data_loader:
     kind: pytorch
     # prompt 池要比 max_requests 大，避免重複送同一張圖而吃到 prefix cache。
-    samples: 100
+    # 必須 >= max_requests，否則 prompt 池會繞回頭、重複送同一張圖而吃到
+    # prefix cache。設成跟 max_requests 一模一樣，代表三個併發等級各自完整
+    # 跑過同一組 1000 張圖、每張剛好一次，工作量完全對齊。
+    # （若擔心有請求重試造成繞回，可留一點餘裕改成 1200。）
+    samples: 1000
     # 預設 shuffle: false + seed 42，確保每次跑到的是同一批圖，前後可比較。
     num_workers: 0
 
   constraints:
-    # 每個併發等級各自套用。要讓 streams: 10 真的壓滿 10 個併發，
-    # count 至少要是最大併發數的數倍，否則請求還沒鋪滿就結束了。
+    # 每個併發等級各自套用一份，不是三個等級合計。
+    #    所以延遲分佈可以直接對比，吞吐量也能自己驗算：
+    #        tok/s = 該回合總 token ÷ 該回合實際耗時
+    #    代價是每個等級的耗時不同（併發越低跑越久），這是刻意的。
     - kind: max_requests
-      count: 50
-    # VLM 單筆請求（圖片編碼 + 視覺 prefill）比純文字慢得多，逾時要放寬。
-    - kind: max_duration
-      seconds: 120
+      count: 100
     - kind: over_saturation
       mode: enforce
       # 視覺 prefill 本來就慢，門檻拉高避免誤判過載而提前中止。
+      # 另外注意內建預設 min_seconds: 30 —— 回合要跑超過 30 秒這個偵測才會啟用，
+      # 前一輪 streams: 10 只跑了 12.7 秒，等於整段完全沒生效。
       minimum_ttft: 10
 
   outputs:
