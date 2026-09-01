@@ -3,34 +3,103 @@ spec:
     kind: openai_http
     target: http://172.22.13.110:8000
     model: Qwen/Qwen3-0.6B
+    request_format: /v1/chat/completions
+    # ⚠️ 必設。不設的話模型可能陷入退化性重複迴圈，一路生到 context 上限
+    #    （前一輪實測有請求吐出 32677 tokens、單筆吃掉 260 秒），
+    #    整份統計的 mean 與吞吐量會全部被那一兩筆汙染。
+    #    封頂 256 後單筆最長約 30ms + 256×6ms ≈ 1.6s，各併發等級才可比。
+    max_tokens: 512
+    extras:
+      # body 內容會被 merge 進 HTTP request body，用來帶 sampling 參數。
+      body:
+        # 從源頭抑制重複迴圈，而不是只靠 max_tokens 硬砍。
+        repetition_penalty: 1.05
   profile:
     kind: concurrent
     streams: [1, 5, 10]
     #streams: [1, 50, 100, 300, 500]
+    # vLLM 第一批請求會吃到一次性冷啟動（CUDA graph / kernel 預熱）。
+    # 前一輪 streams: 10 的頭 10 筆 TTFT 全是 ~3123ms，之後穩定在 ~30ms，
+    # 佔了 50 筆樣本的 20%，把 mean TTFT 推到 588ms、p95 推到 3125ms。
+    # 這段時間的請求照跑，但不列入統計。
+    # 結構為 {percent, value, mode}。
+    warmup:
+      percent: 0.15
+
+  # ⚠️ data 是一個「清單」。同時列出多個來源時 guidellm 會把它們一起載入並
+  #    逐列配對，任何一個來源讀不到檔案就會整列被丟棄。
+  #    以下兩個方案「只能啟用一個」，切換時務必把另一個完整註解掉，
+  #    並同步改下方 data_column_mapper 的 text_column。
   data:
+    # ── 方案 A：直接餵原始的 ShareGPT_V3（94,145 筆、672MB）────────────────
+    #   優點是不必前處理，缺點是資料原封不動，要自己承受兩件事：
+    #     1. conversations 是 [{from, value}, ...]，但 guidellm 的 text_column
+    #        只吃字串（值會被送進 add_text_metrics 做 tokenize）。整份裡有 550 筆
+    #        的 conversations 是空陣列 []，攤不平也轉不成字串，跑起來就會看到
+    #            Skipping data row due to error:
+    #            'list' object has no attribute 'split'
+    #        （另有約 1,300 筆完全沒有 human 輪次，同樣是髒資料。）
+    #        被跳掉的列會讓下面 samples 的 prompt 池往後多吃幾筆，
+    #        前後兩次跑到的樣本邊界就對不齊了。
+    #     2. 長度分佈極度偏斜：human 提問 median 只有 79 字元，p99 卻是 5,413，
+    #        最長一筆有 394,465 字元（≈100K tokens）。單筆離群值就能吃掉整輪
+    #        大半的 prefill，把 mean TTFT 和吞吐量整個汙染掉。
+    #   只在「想看未過濾的原始分佈長什麼樣」時才用這案。
+    #- kind: json_file
+    #  path: ShareGPT_V3_unfiltered_cleaned_split.json
+    #  load_kwargs:
+    #    split: train
+
+    # ── 方案 B（目前啟用）：prepare-sharegpt.py 預處理過的本地檔 ────────────
+    #   先跑 ./prepare-sharegpt.py -n 1200 產出 sharegpt_llm.json。
+    #   它會做三件事：取每段對話的第一個 human 輪攤平成字串欄位 question、
+    #   濾掉空陣列與沒有 human 輪次的髒列、砍掉超過 16000 字元的離群 prompt。
+    #   ⚠️ -n 要 >= 下面的 data_loader.samples，否則 prompt 池會不夠用。
     - kind: json_file
-      path: ShareGPT_V3_unfiltered_cleaned_split.json
+      path: sharegpt_llm.json
       load_kwargs:
         split: train
+
   data_column_mapper:
     kind: generative_column_mapper
+    # 重要：只要有寫 column_mappings，就會「整組取代」內建的預設猜測名單，
+    # 而不是合併。欄位名稱必須對應上方啟用的那個方案：
     column_mappings:
-      text_column: conversations
+      # 方案 A → 原始檔的欄位名
+      #text_column: conversations
+      # 方案 B → prepare-sharegpt.py 的輸出欄位名
+      text_column: question
+
   data_preprocessors:
     - kind: tool_calling_message_extractor
+    # 純文字壓測其實用不到 encode_media（沒有 image/video 欄位可編碼），
+    # 留著是為了跟 vlm yaml 的 pipeline 對齊，實際上是 no-op。
     - kind: encode_media
+
   data_loader:
     kind: pytorch
-    samples: 50
+    # prompt 池要比 max_requests 大，避免重複送同一段 prompt 而吃到 prefix cache。
+    # 設成 1000（>= max_requests 100），代表三個併發等級各自從同一組 prompt 取樣，
+    # 工作量完全對齊。
+    samples: 1000
+    # 預設 shuffle: false + seed 42，確保每次跑到的是同一批 prompt，前後可比較。
     num_workers: 0
+
   constraints:
+    # 每個併發等級各自套用一份，不是三個等級合計。
+    #    所以延遲分佈可以直接對比，吞吐量也能自己驗算：
+    #        tok/s = 該回合總 token ÷ 該回合實際耗時
+    #    代價是每個等級的耗時不同（併發越低跑越久），這是刻意的。
     - kind: max_requests
-      count: 5
-    - kind: max_duration
-      seconds: 30
+      count: 100
     - kind: over_saturation
       mode: enforce
-      minimum_ttft: 5
+      # ShareGPT 的提問 median 只有 79 字元，prefill 很輕、TTFT 本來就低，
+      # 門檻可以壓得比 vlm 那份緊。這裡先沿用 10 秒，觀察後再調。
+      # 另外注意內建預設 min_seconds: 30 —— 回合要跑超過 30 秒這個偵測才會啟用，
+      # 前一輪 streams: 10 只跑了 12.7 秒，等於整段完全沒生效。
+      minimum_ttft: 10
+
   outputs:
     - kind: json
       path: results/llm.json
@@ -42,4 +111,3 @@ spec:
       path: results/llm.html
     - kind: plot
       path: results/llm.png
-

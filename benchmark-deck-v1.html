@@ -1,0 +1,412 @@
+<!doctype html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>量測 LLM 與 VLM</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600&family=IBM+Plex+Sans+TC:wght@300;400;500;600;700&display=swap">
+<style>
+  :root{
+    --bg:#E9EDEF;
+    --stage:#FBFCFD;
+    --ink:#101A21;
+    --muted:#5C6D79;
+    --faint:#8A9AA5;
+    --rule:#D3DCE1;
+    --accent:#0B6E7F;
+    --accent-soft:#DFEFF1;
+    --warn:#A9501C;
+    --warn-soft:#F7E7DC;
+    --shadow:0 24px 60px -20px rgba(16,26,33,.28);
+    --term-bg:#0C151B;
+    --term-ink:#D6E3EA;
+    --term-dim:#6E8391;
+    --term-key:#5FD3E4;
+    --term-warn:#E9A055;
+    color-scheme:light dark;
+  }
+  @media (prefers-color-scheme:dark){
+    :root:not([data-theme="light"]){
+      --bg:#070C10;
+      --stage:#101A21;
+      --ink:#E6EEF2;
+      --muted:#93A6B2;
+      --faint:#6B7E8B;
+      --rule:#22323C;
+      --accent:#3DC7DA;
+      --accent-soft:#0E2C34;
+      --warn:#E9A055;
+      --warn-soft:#2E1F11;
+      --shadow:0 24px 60px -20px rgba(0,0,0,.6);
+      --term-bg:#0A1218;
+    }
+  }
+  :root[data-theme="dark"]{
+    --bg:#070C10;
+    --stage:#101A21;
+    --ink:#E6EEF2;
+    --muted:#93A6B2;
+    --faint:#6B7E8B;
+    --rule:#22323C;
+    --accent:#3DC7DA;
+    --accent-soft:#0E2C34;
+    --warn:#E9A055;
+    --warn-soft:#2E1F11;
+    --shadow:0 24px 60px -20px rgba(0,0,0,.6);
+    --term-bg:#0A1218;
+  }
+
+  *{box-sizing:border-box}
+  html,body{height:100%}
+  body{
+    margin:0;background:var(--bg);color:var(--ink);
+    font-family:"IBM Plex Sans TC","Noto Sans TC",-apple-system,"Segoe UI","Microsoft JhengHei",sans-serif;
+    font-weight:400;-webkit-font-smoothing:antialiased;
+    display:flex;align-items:center;justify-content:center;overflow:hidden;
+  }
+  .mono{font-family:"IBM Plex Mono",ui-monospace,Consolas,monospace;font-variant-numeric:tabular-nums}
+
+  /* ── stage ─────────────────────────────────────────── */
+  #viewport{position:relative;width:100vw;height:100vh;display:flex;align-items:center;justify-content:center}
+  #stage{
+    width:1280px;height:720px;flex:none;
+    background:var(--stage);box-shadow:var(--shadow);
+    position:relative;overflow:hidden;transform-origin:center center;
+    border:1px solid var(--rule);
+  }
+
+  /* ── ruler rail ────────────────────────────────────── */
+  .rail{position:absolute;inset:0 0 auto 0;height:52px;display:flex;align-items:flex-end;
+        padding:0 56px 0;border-bottom:1px solid var(--rule);z-index:5}
+  .rail-ticks{display:flex;align-items:flex-end;gap:0;flex:1;height:100%}
+  .tick{flex:1;height:100%;position:relative;background:none;border:0;padding:0;cursor:pointer}
+  .tick::after{content:"";position:absolute;left:0;bottom:0;width:1px;height:10px;background:var(--rule)}
+  .tick .bar{position:absolute;left:0;right:1px;bottom:0;height:3px;background:transparent;transition:background .35s ease}
+  .tick[aria-current="true"] .bar{background:var(--accent)}
+  .tick .lbl{position:absolute;left:0;bottom:11px;font-size:10.5px;letter-spacing:.05em;color:var(--faint);
+             font-family:"IBM Plex Mono",monospace}
+  .tick[aria-current="true"] .lbl{color:var(--accent)}
+  .tick:focus-visible{outline:2px solid var(--accent);outline-offset:-2px}
+  .rail-id{padding-bottom:9px;padding-left:24px;font-size:10px;letter-spacing:.18em;color:var(--faint);
+           font-family:"IBM Plex Mono",monospace;white-space:nowrap}
+
+  /* ── slides ────────────────────────────────────────── */
+  .slide{position:absolute;inset:52px 0 0 0;padding:44px 56px 40px;display:none;flex-direction:column}
+  .slide.on{display:flex}
+  .slide.on > *{animation:rise .5s cubic-bezier(.2,.7,.3,1) both}
+  .slide.on > *:nth-child(2){animation-delay:.06s}
+  .slide.on > *:nth-child(3){animation-delay:.12s}
+  .slide.on > *:nth-child(4){animation-delay:.18s}
+  @keyframes rise{from{opacity:0;transform:translateY(14px)}to{opacity:1;transform:none}}
+  @media (prefers-reduced-motion:reduce){.slide.on > *{animation:none}}
+
+  .eyebrow{font-family:"IBM Plex Mono",monospace;font-size:11.5px;letter-spacing:.13em;
+           text-transform:uppercase;color:var(--accent);margin:0 0 14px}
+  .eyebrow.warn{color:var(--warn)}
+  h1{font-size:62px;line-height:1.1;font-weight:600;letter-spacing:-.02em;margin:0;text-wrap:balance}
+  h2{font-size:40px;line-height:1.18;font-weight:600;letter-spacing:-.015em;margin:0 0 8px;text-wrap:balance}
+  .lede{font-size:19px;line-height:1.65;color:var(--muted);max-width:60ch;margin:0;font-weight:300}
+  .lede b{color:var(--ink);font-weight:500}
+  .body-cols{display:grid;grid-template-columns:1fr 1fr;gap:44px;margin-top:30px;flex:1;min-height:0}
+  .col{display:flex;flex-direction:column;gap:18px;min-width:0}
+  .label{font-family:"IBM Plex Mono",monospace;font-size:12px;letter-spacing:.04em;
+         text-transform:uppercase;color:var(--faint)}
+
+  /* terminal — deliberately dark in both themes */
+  .term{background:var(--term-bg);color:var(--term-ink);padding:16px 18px;
+        font-family:"IBM Plex Mono",monospace;font-size:14.5px;line-height:1.85;
+        overflow-x:auto;border-left:3px solid var(--accent)}
+  .term.warn{border-left-color:var(--term-warn)}
+  .term .c{color:var(--term-dim)}
+  .term .k{color:var(--term-key)}
+  .term .w{color:var(--term-warn)}
+  .term b{color:#fff;font-weight:600}
+  .term .p{color:var(--term-dim)}
+
+  .quote{border-left:3px solid var(--accent);padding:4px 0 4px 20px;margin:0}
+  .quote p{margin:0;font-size:20px;line-height:1.55;font-weight:300}
+  .quote p b{font-weight:600;color:var(--ink)}
+  .quote cite{display:block;margin-top:12px;font-style:normal;font-size:12px;color:var(--faint);
+              font-family:"IBM Plex Mono",monospace;letter-spacing:.04em;word-break:break-all}
+
+  .cards{display:grid;grid-template-columns:repeat(3,1fr);grid-auto-rows:1fr;gap:16px;margin-top:26px;flex:1;min-height:0}
+  .card{border:1px solid var(--rule);border-top:2px solid var(--accent);padding:18px 18px 20px;
+        display:flex;flex-direction:column;justify-content:space-between;gap:12px;background:none}
+  .card .key{font-family:"IBM Plex Mono",monospace;font-size:14px;color:var(--accent);font-weight:500;word-break:break-all}
+  .card .why{font-size:14.5px;line-height:1.6;color:var(--muted);margin:0;font-weight:300}
+
+  .steps{display:flex;flex-direction:column;gap:16px;margin-top:26px}
+  .step{display:grid;grid-template-columns:78px 1fr;gap:22px;align-items:start}
+  .step .n{font-family:"IBM Plex Mono",monospace;font-size:12px;letter-spacing:.14em;color:var(--faint);
+           padding-top:16px;border-top:1px solid var(--rule)}
+  .step .n b{display:block;font-size:26px;letter-spacing:0;color:var(--ink);font-weight:500;margin-top:4px}
+  .step .t{font-size:16px;line-height:1.6;color:var(--muted);font-weight:300;margin:0 0 8px}
+
+  .stats{display:flex;gap:40px;flex-wrap:wrap}
+  .stat .v{font-family:"IBM Plex Mono",monospace;font-size:40px;font-weight:500;letter-spacing:-.02em;line-height:1.1}
+  .stat .v.bad{color:var(--warn)}
+  .stat .v.good{color:var(--accent)}
+  .stat .v span{font-size:22px}
+  .stat .k{font-size:13px;color:var(--muted);margin-top:6px;font-weight:300}
+
+  .hero-term{margin-top:34px;display:flex;flex-direction:column;gap:12px;align-items:flex-start}
+  .hero-term .term{font-size:17px;padding:18px 22px}
+  .agenda{display:grid;grid-template-columns:repeat(3,1fr);gap:0;margin-top:auto;border-top:1px solid var(--rule)}
+  .agenda div{padding:22px 24px 0 0;border-right:1px solid var(--rule)}
+  .agenda div:last-child{border-right:0}
+  .agenda .n{font-family:"IBM Plex Mono",monospace;font-size:11px;letter-spacing:.2em;color:var(--accent);display:block;margin-bottom:10px}
+  .agenda p{margin:0;font-size:17px;line-height:1.5;font-weight:400}
+
+  .note{font-size:14.5px;line-height:1.65;color:var(--muted);font-weight:300;margin:0}
+  .note b{color:var(--ink);font-weight:500}
+  .hl{background:var(--accent-soft);color:var(--accent);padding:1px 6px;font-weight:500;
+      font-family:"IBM Plex Mono",monospace;font-size:.94em}
+
+  ul.ticks{list-style:none;margin:0;padding:0;display:flex;flex-direction:column;gap:14px}
+  ul.ticks li{padding-left:22px;position:relative;font-size:16px;line-height:1.65;color:var(--muted);font-weight:300}
+  ul.ticks li::before{content:"";position:absolute;left:0;top:12px;width:10px;height:1px;background:var(--accent)}
+  ul.ticks li b{color:var(--ink);font-weight:500}
+
+  .foot{margin-top:auto;padding-top:18px;border-top:1px solid var(--rule);
+        display:flex;justify-content:space-between;gap:24px;align-items:baseline;
+        font-family:"IBM Plex Mono",monospace;font-size:11.5px;letter-spacing:.06em;color:var(--faint)}
+
+  /* ── nav ───────────────────────────────────────────── */
+  .edge{position:absolute;top:52px;bottom:0;width:12%;border:0;background:none;cursor:pointer;z-index:4;opacity:0}
+  .edge.prev{left:0;cursor:w-resize}
+  .edge.next{right:0;cursor:e-resize}
+  .hint{position:fixed;bottom:14px;left:50%;transform:translateX(-50%);z-index:20;
+        font-family:"IBM Plex Mono",monospace;font-size:11px;letter-spacing:.12em;color:var(--faint);
+        transition:opacity .6s ease}
+  .hint.hide{opacity:0}
+</style>
+</head>
+<body>
+<div id="viewport">
+  <div id="stage">
+
+    <nav class="rail" aria-label="投影片導覽">
+      <div class="rail-ticks" id="ticks"></div>
+      <div class="rail-id"><span id="pos">01</span> / 07</div>
+    </nav>
+
+    <!-- 1 ───────────────────────────────────────────── -->
+    <section class="slide on" data-t="封面">
+      <p class="eyebrow">vLLM &middot; GuideLLM &middot; Benchmark</p>
+      <h1>一支指令，<br>把 LLM 和 VLM 都量完</h1>
+      <p class="lede" style="margin-top:22px">用 vLLM 官方推薦的 GuideLLM，跑跟 vLLM 一樣的資料集，量出彼此可以直接比較的數字。</p>
+      <div class="hero-term">
+        <div class="term">./benchmark-run.sh <b>LLM</b>　<span class="c"># 純文字模型</span><br>./benchmark-run.sh <b>VLM</b>　<span class="c"># 看得懂圖的模型</span></div>
+        <p class="note">同一套流程、同一份設定，只換這一個參數。</p>
+      </div>
+      <div class="agenda">
+        <div><span class="n">重點 01</span><p>指令簡單到只差一個字</p></div>
+        <div><span class="n">重點 02</span><p>vLLM 官方指名的工具</p></div>
+        <div><span class="n">重點 03</span><p>設定決定數據準不準</p></div>
+      </div>
+    </section>
+
+    <!-- 2 ───────────────────────────────────────────── -->
+    <section class="slide" data-t="為什麼">
+      <p class="eyebrow">重點 01 &middot; 工具選擇</p>
+      <h2>不是我們挑的，是 vLLM 官方指名的</h2>
+      <div class="body-cols">
+        <div class="col">
+          <blockquote class="quote">
+            <p>&ldquo;For benchmarking production vLLM servers, we recommend <b>GuideLLM</b>, an established performance benchmarking framework with live progress updates and automatic report generation.&rdquo;</p>
+            <cite>docs.vllm.ai/en/latest/benchmarking/cli/</cite>
+          </blockquote>
+          <p class="note">同一段官方文件還寫明：在<b>資料集載入、請求格式、負載模式</b>上，GuideLLM 比內建的 <span class="hl">vllm bench serve</span> 更有彈性。</p>
+        </div>
+        <div class="col">
+          <p class="label">而且用的是同一批資料集</p>
+          <ul class="ticks">
+            <li><b>ShareGPT</b>　真人的 ChatGPT 對話紀錄，壓測界的事實標準　&rarr;　純文字 LLM</li>
+            <li><b>ShareGPT4V</b>　真實照片配真實提問　&rarr;　看得懂圖的 VLM</li>
+            <li>兩份都在 vLLM 官方支援清單上，所以我們的數字<b>對得上外部報告</b></li>
+          </ul>
+          <p class="note">跑完自動產出 <span class="hl">json</span> <span class="hl">csv</span> <span class="hl">html</span> <span class="hl">png</span> 四種報告，不必自己畫圖。</p>
+        </div>
+      </div>
+    </section>
+
+    <!-- 3 ───────────────────────────────────────────── -->
+    <section class="slide" data-t="怎麼跑">
+      <p class="eyebrow">重點 02 &middot; 操作</p>
+      <h2>三步驟，LLM 跟 VLM 只差最後一個字</h2>
+      <div class="steps">
+        <div class="step">
+          <div class="n">環境<b>01</b></div>
+          <div>
+            <p class="t">裝一次就好，之後不用再碰。</p>
+            <div class="term"><span class="c"># GPU 機器</span>　./vllm-install.sh<br><span class="c"># 客戶端</span>　　./benchmark-install.sh</div>
+          </div>
+        </div>
+        <div class="step">
+          <div class="n">資料<b>02</b></div>
+          <div>
+            <p class="t">下載並濾掉髒資料，各產出一個 json（VLM 另外把圖抓下來）。</p>
+            <div class="term">./prepare-sharegpt.py   -n 50000 --min-chars 10 --max-chars 10000　<span class="c">&rarr; sharegpt_llm.json</span><br>./prepare-sharegpt4v.py -n 10000 --jobs 32　　　　　　　　　　　<span class="c">&rarr; sharegpt4v_coco.json + images/</span></div>
+          </div>
+        </div>
+        <div class="step">
+          <div class="n">開跑<b>03</b></div>
+          <div>
+            <p class="t">伺服器端換模型名稱、客戶端換一個參數，就這樣。</p>
+            <div class="term"><span class="p">server $</span> ./vllm-run.sh Qwen/Qwen3-0.6B　　　　　<span class="p">client $</span> ./benchmark-run.sh <b>LLM</b><br><span class="p">server $</span> ./vllm-run.sh Qwen/Qwen3-VL-2B-Instruct　<span class="p">client $</span> ./benchmark-run.sh <b>VLM</b></div>
+          </div>
+        </div>
+      </div>
+      <div class="foot"><span>伺服器細部參數 &rarr; vllm-run.yaml</span><span>benchmark-run-llm.yaml　benchmark-run-vlm.yaml</span></div>
+    </section>
+
+    <!-- 4 ───────────────────────────────────────────── -->
+    <section class="slide" data-t="設定總覽">
+      <p class="eyebrow">重點 03 &middot; benchmark-run-vlm.yaml</p>
+      <h2>六個設定，讓數字從「大概」變成「可信」</h2>
+      <p class="lede">每一項都在做同一件事：<b>把不該進統計的東西擋在外面</b>，讓三個併發等級跑的工作量完全一樣。</p>
+      <div class="cards">
+        <div class="card"><span class="key">max_tokens: 512</span><p class="why">輸出封頂，避免單筆失控的請求吃掉整輪統計。</p></div>
+        <div class="card"><span class="key">repetition_penalty: 1.05</span><p class="why">從源頭抑制重複迴圈，而不是只靠封頂硬砍。</p></div>
+        <div class="card"><span class="key">warmup: percent 0.15</span><p class="why">前 15% 照跑但不列入統計，排除 GPU 冷啟動。</p></div>
+        <div class="card"><span class="key">image max_size: 512</span><p class="why">圖片最長邊統一，每筆的 image token 數才一致。</p></div>
+        <div class="card"><span class="key">samples: 1000　seed: 42</span><p class="why">每次都跑同一批題目，也不會重複到而吃 prefix cache。</p></div>
+        <div class="card"><span class="key">max_requests: 100</span><p class="why">每個併發等級各跑 100 筆，延遲分佈可以直接對比。</p></div>
+      </div>
+      <div class="foot"><span>profile: concurrent　streams: [1, 5, 10]</span><span>同一份設定，換掉 model 與資料就是 LLM 版</span></div>
+    </section>
+
+    <!-- 5 ───────────────────────────────────────────── -->
+    <section class="slide" data-t="陷阱一">
+      <p class="eyebrow warn">實測踩到的坑 &middot; 01</p>
+      <h2>沒設 max_tokens，一筆請求毀掉整輪</h2>
+      <div class="body-cols">
+        <div class="col">
+          <p class="label">模型吐出來的東西長這樣</p>
+          <div class="term warn"><span class="c">…The chimpanzee in the image is not afraid<br>of Jane, but the chimpanzees in the wild were<br>not afraid of Jane in the first place. The<br>chimpanzee in the image is not afraid of Jane…</span></div>
+          <p class="note">Qwen3-VL-2B 陷入<b>退化性重複迴圈</b>，一路生到 32K context 上限才停。</p>
+          <div class="stats">
+            <div class="stat"><div class="v bad">32,677</div><div class="k">單筆 output token</div></div>
+            <div class="stat"><div class="v bad">260<span>s</span></div><div class="k">單筆耗時</div></div>
+            <div class="stat"><div class="v bad">81<span>%</span></div><div class="k">佔掉該輪全部 token</div></div>
+          </div>
+        </div>
+        <div class="col">
+          <p class="label">統計就被汙染成這樣</p>
+          <p class="note">output token　<b>mean 1095</b>　vs　median 207　&mdash;　平均值完全失真，吞吐量也跟著假掉。</p>
+          <p class="label" style="margin-top:6px">改善方案</p>
+          <div class="term"><span class="k">max_tokens</span>: <b>512</b><br><span class="k">extras</span>:<br>　<span class="k">body</span>:<br>　　<span class="k">repetition_penalty</span>: <b>1.05</b></div>
+          <p class="note">封頂後單筆最長約 1.6 秒，各併發等級才有可比性；<span class="hl">repetition_penalty</span> 則直接降低它繞圈的機率。</p>
+        </div>
+      </div>
+    </section>
+
+    <!-- 6 ───────────────────────────────────────────── -->
+    <section class="slide" data-t="陷阱二">
+      <p class="eyebrow warn">實測踩到的坑 &middot; 02</p>
+      <h2>前 10 筆量到的不是延遲，是開機時間</h2>
+      <div class="body-cols">
+        <div class="col">
+          <p class="label">把 streams=10 的請求按時間排序</p>
+          <div class="term warn"><span class="c">#00</span> t+0.00s  ttft=<span class="w">3122.9ms</span>　<span class="c">&larr; 前 10 筆同時打進去</span><br><span class="c">#01</span> t+0.00s  ttft=<span class="w">3122.8ms</span><br><span class="c">…</span><br><span class="c">#09</span> t+0.00s  ttft=<span class="w">3125.1ms</span><br><span class="c">#10</span> t+3.98s  ttft=<b>30.5ms</b>　　<span class="c">&larr; 之後全部回到 30ms</span><br><span class="c">#11</span> t+4.21s  ttft=<b>28.4ms</b></div>
+          <p class="note">第一批吃到 vLLM 的<b>一次性冷啟動</b>（CUDA graph / kernel 預熱）。整回合只跑 12.7 秒，這 10 筆就佔了 20%。</p>
+        </div>
+        <div class="col">
+          <p class="label">於是報表長這樣</p>
+          <div class="stats">
+            <div class="stat"><div class="v bad">588<span>ms</span></div><div class="k">mean TTFT（假的）</div></div>
+            <div class="stat"><div class="v bad">3,125<span>ms</span></div><div class="k">p95 TTFT（假的）</div></div>
+            <div class="stat"><div class="v good">30<span>ms</span></div><div class="k">median TTFT（真值）</div></div>
+          </div>
+          <p class="label" style="margin-top:6px">改善方案</p>
+          <div class="term"><span class="k">profile</span>:<br>　<span class="k">kind</span>: concurrent<br>　<span class="k">streams</span>: [1, 5, 10]<br>　<span class="k">warmup</span>:<br>　　<span class="k">percent</span>: <b>0.15</b>　<span class="c"># 照跑，但不列入統計</span></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- 7 ───────────────────────────────────────────── -->
+    <section class="slide" data-t="總結">
+      <p class="eyebrow">帶走這三句</p>
+      <h2>簡單的指令，可信的數字</h2>
+      <div class="body-cols">
+        <div class="col">
+          <ul class="ticks">
+            <li><b>一支指令通吃</b>　<span class="hl">./benchmark-run.sh LLM</span> 或 <span class="hl">VLM</span>，前後流程完全一樣。</li>
+            <li><b>官方背書的工具</b>　vLLM 文件直接推薦 GuideLLM，連資料集都跟官方對齊。</li>
+            <li><b>準確度寫在 yaml 裡</b>　封頂輸出、跳過暖機、統一圖片尺寸、固定題目池。</li>
+          </ul>
+        </div>
+        <div class="col">
+          <p class="label">跑完會拿到</p>
+          <div class="term">results/vlm.<span class="k">json</span>　<span class="c"># 原始數據</span><br>results/vlm.<span class="k">csv</span>　　<span class="c"># 進報表用</span><br>results/vlm.<span class="k">html</span>　<span class="c"># 互動式報告</span><br>results/vlm.<span class="k">png</span>　　<span class="c"># 延遲 / 吞吐量圖</span></div>
+          <p class="note">TTFT、ITL、TPOT、吞吐量，三個併發等級並排比較。</p>
+        </div>
+      </div>
+      <div class="foot"><span>GuideLLM　vllm-project.github.io/guidellm</span><span>vLLM Benchmark CLI　docs.vllm.ai/en/latest/benchmarking/cli/</span></div>
+    </section>
+
+    <button class="edge prev" id="prev" aria-label="上一頁"></button>
+    <button class="edge next" id="next" aria-label="下一頁"></button>
+  </div>
+</div>
+<div class="hint" id="hint">&larr; &rarr; 或點畫面兩側翻頁</div>
+
+<script>
+(function(){
+  var slides = Array.prototype.slice.call(document.querySelectorAll('.slide'));
+  var ticks  = document.getElementById('ticks');
+  var pos    = document.getElementById('pos');
+  var stage  = document.getElementById('stage');
+  var hint   = document.getElementById('hint');
+  var i = 0;
+
+  slides.forEach(function(s, n){
+    var b = document.createElement('button');
+    b.className = 'tick';
+    b.type = 'button';
+    b.innerHTML = '<span class="lbl">' + s.dataset.t + '</span><span class="bar"></span>';
+    b.setAttribute('aria-label', '第 ' + (n + 1) + ' 頁：' + s.dataset.t);
+    b.addEventListener('click', function(){ go(n); });
+    ticks.appendChild(b);
+  });
+  var tickEls = Array.prototype.slice.call(ticks.children);
+
+  function go(n){
+    i = Math.max(0, Math.min(slides.length - 1, n));
+    slides.forEach(function(s, k){ s.classList.toggle('on', k === i); });
+    tickEls.forEach(function(t, k){ t.setAttribute('aria-current', k === i ? 'true' : 'false'); });
+    pos.textContent = ('0' + (i + 1)).slice(-2);
+    hint.classList.add('hide');
+  }
+
+  document.getElementById('prev').addEventListener('click', function(){ go(i - 1); });
+  document.getElementById('next').addEventListener('click', function(){ go(i + 1); });
+  document.addEventListener('keydown', function(e){
+    if (e.key === 'ArrowRight' || e.key === 'PageDown' || e.key === ' ') { e.preventDefault(); go(i + 1); }
+    else if (e.key === 'ArrowLeft' || e.key === 'PageUp') { e.preventDefault(); go(i - 1); }
+    else if (e.key === 'Home') { go(0); }
+    else if (e.key === 'End') { go(slides.length - 1); }
+  });
+
+  var x0 = null;
+  document.addEventListener('touchstart', function(e){ x0 = e.touches[0].clientX; }, {passive:true});
+  document.addEventListener('touchend', function(e){
+    if (x0 === null) return;
+    var dx = e.changedTouches[0].clientX - x0;
+    if (Math.abs(dx) > 50) go(i + (dx < 0 ? 1 : -1));
+    x0 = null;
+  }, {passive:true});
+
+  function fit(){
+    var s = Math.min(window.innerWidth / 1280, window.innerHeight / 720);
+    stage.style.transform = 'scale(' + s + ')';
+  }
+  window.addEventListener('resize', fit);
+  fit();
+  go(0);
+})();
+</script>
+</body>
+</html>
