@@ -11,9 +11,6 @@ tensor-parallel-size: 1
 
 # 用於模型執行時的 GPU 記憶體比例，取值範圍為 0 到 1。
 # 例如，值為 0.5 表示 GPU 記憶體利用率為 50%。如果未指定，則使用預設值 0.92。
-# 此限制為單一實例的限制，僅適用於目前 vLLM 實例。即使在同一 GPU 上運行著另
-# 一個 vLLM 實例，也無關緊要。例如，如果在同一 GPU 上執行兩個 vLLM 實例，
-# 則可以將每個實例的 GPU 記憶體使用率設定為 0.5。
 gpu-memory-utilization: 0.5
 
 # 單一請求可用的最大 context 長度（prompt + 生成，單位為 token）。
@@ -24,7 +21,7 @@ gpu-memory-utilization: 0.5
 # 加上文字 prompt 與輸出也遠低於 32K，因此設 32768 綽綽有餘，
 # 對應的 KV cache 需求約 3.5 GiB。
 # 若之後要拉高併發（streams 到數百），可再往下調到 8192 換取更多併發空間。
-max-model-len: 32768
+max-model-len: 131072
 
 # 用於量化權重的方法。
 # 如果為 `None`，首先檢查模型設定檔中的 `quantization_config` 屬性。如果該屬性
@@ -38,5 +35,134 @@ pipeline-parallel-size: 1
 # 要執行多少個 API 伺服器程序。
 # 如果未指定，預設使用 `data-parallel-size` 的值。
 #api-server-count: 1
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# 排程 / 併發（benchmark 最關鍵的一組）
+# ─────────────────────────────────────────────────────────────────────────────
+
+# 每次迭代的最大序列數，也就是伺服器端的併發天花板。
+# 這個值必須 >= benchmark client 最大的 streams，否則超出的請求會停在
+# scheduler queue 等待，TTFT 被排隊時間灌爆，量到的是「這個上限的排隊行為」
+# 而不是該併發等級的真實表現。benchmark-run-vlm.yaml 規劃跑到 streams: 500，
+# 所以這裡取 512。
+# ⚠️ 一定要明寫：vLLM V1 的預設值是依裝置自動推算的（API server 情境常見 1024），
+#    不同版本／不同卡會不一樣，留白等於在 benchmark 裡放一個不可重現的變因。
+max-num-seqs: 512
+
+# 每次迭代的最大批次 token 數，控制 prefill 一次能吞多少。
+# VLM 的 image token 很吃這個額度：512px 的圖約數百個 token，併發一高，
+# 每個 iteration 的 prefill 量就會撞到這個上限而被拆成多輪。
+# 調小 → 單筆 TTFT 較穩、吞吐較低；調大 → 吞吐較高、但長 prefill 會擋住
+# 其他請求的 decode，TTFT 尾巴變長。留空使用 vLLM 依情境推算的預設值。
+#max-num-batched-tokens: 8192
+
+# 依 max-num-batched-tokens 把 prefill 請求切塊處理，
+# 讓大筆 prefill 不會整段霸佔一個 iteration、把正在 decode 的請求卡住。
+# V1 已預設啟用；VLM 的 prefill 特別重，維持開啟。
+enable-chunked-prefill: true
+
+# 啟用 automatic prefix caching（相同前綴的 KV 直接重用）。
+# V1 預設就是 true，寫出來是為了「釘住狀態」而非開啟功能 —— V0 時代預設為
+# false，明寫才能跨版本重現。要關掉得用 --no-enable-prefix-caching。
+# ⚠️ 對 benchmark 而言這是一個會灌水的變因：重複送同一筆 prompt 會直接命中
+#    cache、TTFT 掉到趨近 0。benchmark-run-vlm.yaml 把 data_loader.samples
+#    設成 >= max_requests（1000 張圖各送一次）就是為了避開這件事，
+#    實際命中的只剩共用的 system prompt 前綴，影響可忽略。
+enable-prefix-caching: true
+
+# 請求排程順序：fcfs（先到先服務，預設）或 priority（依 priority 欄位）。
+# benchmark 要的是可預期的排隊行為，維持 fcfs。
+#scheduling-policy: fcfs
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# 精度與 KV cache
+# ─────────────────────────────────────────────────────────────────────────────
+
+# 模型權重與 activation 的資料型別。
+# auto：FP32/FP16 的模型用 FP16，BF16 的模型用 BF16。
+# 除非要刻意比較精度對速度的影響，否則不要動 —— 換 dtype 會同時改變
+# 計算速度與權重佔用，兩個變因一起變就無法歸因。
+dtype: auto
+
+# KV cache 的儲存型別。auto 表示跟著模型的 dtype 走。
+# 設成 fp8 可讓同樣的 GPU 記憶體裝下約兩倍的 KV cache（等於更高併發或更長
+# context），代價是精度損失，且需要硬體支援（Hopper / Ada 之後）。
+kv-cache-dtype: auto
+
+# ⚠️ 沒有 --swap-space 這個參數了（已用 --help=all 確認）。
+#    那是 V0 時代的東西：KV cache 不夠時把被搶佔的序列換出到 CPU 記憶體。
+#    V1 engine 移除了 swap 路徑，preemption 一律走 recompute（直接重算 prefill）。
+#    所以高併發下的延遲尾巴只能靠 gpu-memory-utilization / max-model-len /
+#    max-num-seqs 這三個去調 KV cache 容量，沒有 swap 可以當緩衝。
+
+# 連續 token 區塊的大小，可選 8 / 16 / 32 / 64 / 128。
+# 預設值由平台決定，一般不需要調。
+#block-size: 16
+
+# 每個 GPU 卸載到 CPU 的權重空間（GiB），預設 0 表示不卸載。
+# 只有在 VRAM 塞不下模型時才用，會大幅拖慢推論，benchmark 情境應維持 0。
+#cpu-offload-gb: 0
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# 執行期行為
+# ─────────────────────────────────────────────────────────────────────────────
+
+# 強制使用 PyTorch eager 模式，等同關閉 CUDA graph。
+# 開啟後啟動變快、記憶體省一些，但 decode 每步都多一層 kernel launch 開銷，
+# 效能數字會明顯偏低 —— benchmark 不要開，除非是在排查 CUDA graph 的問題。
+# 註：這也會消掉 benchmark-run-vlm.yaml 提到的冷啟動 TTFT 尖峰，
+#     但那個問題該用 client 端的 warmup 解，不是用關掉 CUDA graph 解。
+enforce-eager: false
+
+# 信任並執行 HuggingFace repo 內附的自訂模型程式碼。
+# 較新的模型（含部分 Qwen-VL 版本）沒有這個會載入失敗。
+trust-remote-code: true
+
+# API 中對外呈現的模型名稱，可給多個別名。
+# ⚠️ 不設的話對外名稱就是 `vllm serve` 的那個 MODEL_TAG，
+#    必須與 benchmark-run-vlm.yaml 的 backend.model 完全一致。
+#served-model-name: Qwen/Qwen3-VL-2B-Instruct
+
+# 隨機種子，讓取樣結果可重現。
+seed: 0
+
+# 權重載入格式，預設 auto（優先 safetensors，退回 pt）。
+#load-format: auto
+
+# 權重下載／載入目錄，預設為 HuggingFace 的 cache 目錄。
+#download-dir: ~/.cache/huggingface
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# 多模態（VLM 專用）
+# ─────────────────────────────────────────────────────────────────────────────
+
+# 限制每個 prompt 各模態的輸入數量上限，預設每種 999。
+# 壓測時設成 1 可以確保沒有任何一筆請求夾帶多張圖而拉高 prefill 量，
+# 讓各併發等級的工作量真正對齊。
+limit-mm-per-prompt:
+  image: 1
+
+# 覆寫多模態前處理器的設定，例如 Qwen-VL 的動態解析度上下限。
+# 這裡設的是「伺服器端」的第二道限制；benchmark-run-vlm.yaml 已在 client 端
+# 用 encode_media.image_kwargs.max_size: 512 縮過圖，兩邊擇一即可，
+# 同時設會疊加、不易歸因。
+#mm-processor-kwargs:
+#  max_pixels: 262144
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# 日誌
+# ─────────────────────────────────────────────────────────────────────────────
+
+# 逐筆請求日誌。高併發下這個日誌本身就會吃掉 CPU 並干擾量測。
+# 本版是 --enable-log-requests（已用 --help=all 確認），預設 false，
+# 也就是「本來就不記錄」，benchmark 不需要設定任何東西。
+# 舊版的 --disable-log-requests 已經不存在，寫了會讓 server 啟動失敗。
+# 只有在要除錯單筆請求內容時才臨時打開：
+#enable-log-requests: true
 
 

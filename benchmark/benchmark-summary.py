@@ -7,6 +7,7 @@ guidellm 自己輸出的 vlm.csv 有兩層表頭、上百個欄位，不適合�
 USAGE:
     benchmark-summary.py results
     benchmark-summary.py vlm-results-v2 vlm-results-v3 -o compare.csv
+    benchmark-summary.py results/20260902-153045 -t 20260902-153045 --append -o results/summary.csv
 """
 
 import argparse
@@ -15,8 +16,10 @@ import json
 import os
 import sys
 
-# 每列的欄位順序；前四欄是識別用，其餘是要比較的指標。
+# 每列的欄位順序；前五欄是識別用，其餘是要比較的指標。
+# Timestamp 標記這列來自哪一輪 benchmark，多輪 append 進同一份 summary.csv 時用來分辨。
 COLUMNS = [
+    "Timestamp",
     "Run",
     "Model",
     "Strategy",
@@ -30,15 +33,23 @@ COLUMNS = [
     "Output token throughput (tok/s)",
     "Total token throughput (tok/s)",
     "Mean TTFT (ms)",
+    "Median TTFT (ms)",
+    "P90 TTFT (ms)",
     "P99 TTFT (ms)",
     "Mean TPOT (ms)",
+    "Median TPOT (ms)",
+    "P90 TPOT (ms)",
     "P99 TPOT (ms)",
-    "Mean E2EL Latency (ms)",
+    "Mean ITL (ms)",
+    "Median ITL (ms)",
+    "P90 ITL (ms)",
+    "P99 ITL (ms)",
+    "Median E2EL Latency (ms)",
 ]
 
 # 文字區塊裡要印出來的欄位（識別欄不印，改放在標題列）。
-TEXT_THROUGHPUT = COLUMNS[4:12]
-TEXT_LATENCY = COLUMNS[12:]
+TEXT_THROUGHPUT = COLUMNS[5:13]
+TEXT_LATENCY = COLUMNS[13:]
 
 
 def find_result_files(path):
@@ -77,7 +88,7 @@ def describe_strategy(strategy):
     return kind, level if level is not None else ""
 
 
-def summarise(path):
+def summarise(path, timestamp=""):
     """把一份 guidellm JSON 轉成多列 dict，一個併發等級一列。"""
     with open(path, encoding="utf-8") as handle:
         data = json.load(handle)
@@ -105,6 +116,7 @@ def summarise(path):
         per_sec = (lambda value: value / duration) if duration > 0 else (lambda value: 0.0)
 
         rows.append({
+            "Timestamp": timestamp,
             "Run": run,
             "Model": model,
             "Strategy": strategy,
@@ -117,21 +129,44 @@ def summarise(path):
             "Request throughput (req/s)": round(per_sec(successful), 2),
             "Output token throughput (tok/s)": round(per_sec(output_tokens), 2),
             "Total token throughput (tok/s)": round(per_sec(total_tokens), 2),
-            "Mean TTFT (ms)": round(stat(metrics, "time_to_first_token_ms"), 2),
+            "Mean TTFT (ms)": round(stat(metrics, "time_to_first_token_ms", "mean"), 2),
+            "Median TTFT (ms)": round(stat(metrics, "time_to_first_token_ms", "median"), 2),
+            "P90 TTFT (ms)": round(stat(metrics, "time_to_first_token_ms", "p90"), 2),
             "P99 TTFT (ms)": round(stat(metrics, "time_to_first_token_ms", "p99"), 2),
-            "Mean TPOT (ms)": round(stat(metrics, "time_per_output_token_ms"), 2),
+            "Mean TPOT (ms)": round(stat(metrics, "time_per_output_token_ms", "mean"), 2),
+            "Median TPOT (ms)": round(stat(metrics, "time_per_output_token_ms", "median"), 2),
+            "P90 TPOT (ms)": round(stat(metrics, "time_per_output_token_ms", "p90"), 2),
             "P99 TPOT (ms)": round(stat(metrics, "time_per_output_token_ms", "p99"), 2),
+            # ITL 只算 token 之間的間隔（不含第一顆 token），TPOT 則把 TTFT 攤進去，兩者會有落差。
+            "Mean ITL (ms)": round(stat(metrics, "inter_token_latency_ms", "mean"), 2),
+            "Median ITL (ms)": round(stat(metrics, "inter_token_latency_ms", "median"), 2),
+            "P90 ITL (ms)": round(stat(metrics, "inter_token_latency_ms", "p90"), 2),
+            "P99 ITL (ms)": round(stat(metrics, "inter_token_latency_ms", "p99"), 2),
             # request_latency 是秒，其餘延遲指標都是毫秒，這裡統一成毫秒。
-            "Mean E2EL Latency (ms)": round(stat(metrics, "request_latency") * 1000, 2),
+            "Median E2EL Latency (ms)": round(stat(metrics, "request_latency", "median") * 1000, 2),
         })
     return rows
+
+
+def check_existing_header(path):
+    """append 前確認舊檔的表頭跟現在的欄位一致，避免整份 CSV 欄位錯位。"""
+    with open(path, newline="", encoding="utf-8") as handle:
+        header = next(csv.reader(handle), [])
+    if header != COLUMNS:
+        sys.exit(
+            f"Existing CSV has a different header, refusing to append: {path}\n"
+            f"  existing: {header}\n"
+            f"  expected: {COLUMNS}\n"
+            "把舊檔改名或刪掉後再跑一次。"
+        )
 
 
 def print_text(rows, stream):
     """印出跟 vLLM benchmark 腳本同樣版型的文字摘要，方便直接貼進報告。"""
     for row in rows:
         print("=" * 48, file=stream)
-        print(f"{row['Run']}  |  {row['Strategy']} @ {row['Concurrency']}", file=stream)
+        label = f"{row['Timestamp']}  |  " if row["Timestamp"] else ""
+        print(f"{label}{row['Run']}  |  {row['Strategy']} @ {row['Concurrency']}", file=stream)
         print("-" * 48, file=stream)
         for key in TEXT_THROUGHPUT:
             print(f"{key + ':':<33}{row[key]}", file=stream)
@@ -146,12 +181,15 @@ def main():
     parser.add_argument("paths", nargs="+", help="guidellm 結果資料夾或 JSON 檔（可給多個以便比較）")
     parser.add_argument("-o", "--output", help="CSV 輸出路徑，預設寫到 stdout")
     parser.add_argument("--no-text", action="store_true", help="只輸出 CSV，不印文字摘要")
+    parser.add_argument("-t", "--timestamp", default="", help="這一輪的時間戳記，寫進 Timestamp 欄位")
+    parser.add_argument("--append", action="store_true",
+                        help="把結果接在既有 CSV 後面（沿用原檔的表頭），而不是覆寫")
     args = parser.parse_args()
 
     rows = []
     for path in args.paths:
         for result_file in find_result_files(path):
-            rows.extend(summarise(result_file))
+            rows.extend(summarise(result_file, args.timestamp))
 
     if not rows:
         sys.exit("No benchmarks found in the given results.")
@@ -160,18 +198,25 @@ def main():
     if not args.no_text:
         print_text(rows, sys.stderr if not args.output else sys.stdout)
 
+    # 只有「檔案已存在且有內容」時才真的 append；否則照常寫一份含表頭的新檔。
+    append = bool(args.output) and args.append and os.path.isfile(args.output) and os.path.getsize(args.output) > 0
+    if append:
+        check_existing_header(args.output)
+
     if args.output:
-        handle = open(args.output, "w", newline="", encoding="utf-8")
+        handle = open(args.output, "a" if append else "w", newline="", encoding="utf-8")
     else:
         handle = sys.stdout
     try:
         writer = csv.DictWriter(handle, fieldnames=COLUMNS)
-        writer.writeheader()
+        if not append:
+            writer.writeheader()
         writer.writerows(rows)
     finally:
         if args.output:
             handle.close()
-            print(f"Wrote {len(rows)} rows to {args.output}", file=sys.stderr)
+            verb = "Appended" if append else "Wrote"
+            print(f"{verb} {len(rows)} rows to {args.output}", file=sys.stderr)
 
 
 if __name__ == "__main__":
