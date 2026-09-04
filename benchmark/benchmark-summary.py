@@ -4,6 +4,9 @@
 guidellm 自己輸出的 vlm.csv 有兩層表頭、上百個欄位，不適合直接拿來比較。
 這支腳本改讀同一輪的 vlm.json（結構化、欄位穩定），每個併發等級輸出一列。
 
+同一輪如果有 benchmark-monitor.sh 的取樣檔（結果資料夾裡的 system-monitor.csv），
+會依每個併發等級的起訖時間切窗，把 CPU / GPU / dRAM / vRAM / 功耗的平均值與最大值一起寫進去。
+
 USAGE:
     benchmark-summary.py results
     benchmark-summary.py vlm-results-v2 vlm-results-v3 -o compare.csv
@@ -47,9 +50,24 @@ COLUMNS = [
     "Median E2EL Latency (ms)",
 ]
 
+# 資源監控欄位：benchmark-monitor.sh 取樣的 CSV 欄名 -> summary 裡的顯示名。
+# 每個指標各出 Avg / Max 兩欄，接在原本的欄位後面。
+MONITOR_METRICS = [
+    ("cpu_util_pct", "CPU Usage (%)"),
+    ("gpu_util_pct", "GPU Usage (%)"),
+    ("dram_used_gb", "dRAM Usage (GB)"),
+    ("vram_used_gb", "vRAM Usage (GB)"),
+    ("gpu_power_w", "GPU Power comp. (W)"),
+]
+MONITOR_COLUMNS = [f"{agg} {label}" for _, label in MONITOR_METRICS for agg in ("Avg", "Max")]
+MONITOR_FILENAME = "system-monitor.csv"
+
+COLUMNS += MONITOR_COLUMNS
+
 # 文字區塊裡要印出來的欄位（識別欄不印，改放在標題列）。
 TEXT_THROUGHPUT = COLUMNS[5:13]
-TEXT_LATENCY = COLUMNS[13:]
+TEXT_LATENCY = COLUMNS[13:26]
+TEXT_RESOURCE = MONITOR_COLUMNS
 
 
 def find_result_files(path):
@@ -66,6 +84,39 @@ def find_result_files(path):
     if not files:
         sys.exit(f"No .json result file under: {path}")
     return files
+
+
+def load_monitor(path):
+    """讀 benchmark-monitor.sh 的取樣 CSV，回傳依時間排序的 [(epoch, {欄位: 值})]。"""
+    if not path or not os.path.isfile(path):
+        return []
+    samples = []
+    with open(path, newline="", encoding="utf-8") as handle:
+        for record in csv.DictReader(handle):
+            try:
+                moment = float(record.get("timestamp", ""))
+            except (TypeError, ValueError):
+                continue  # 中途被砍時最後一列可能是半行，跳過就好。
+            values = {}
+            for key, _ in MONITOR_METRICS:
+                try:
+                    values[key] = float((record.get(key) or "").strip())
+                except ValueError:
+                    pass  # 取不到的指標（沒有 nvidia-smi、功耗回報 [N/A]）留空。
+            samples.append((moment, values))
+    samples.sort(key=lambda item: item[0])
+    return samples
+
+
+def monitor_stats(samples, start, end):
+    """取 [start, end] 這段時間內的取樣，每個指標算平均與最大值。"""
+    window = [values for moment, values in samples if start <= moment <= end]
+    row = {}
+    for key, label in MONITOR_METRICS:
+        series = [values[key] for values in window if key in values]
+        row[f"Avg {label}"] = round(sum(series) / len(series), 2) if series else ""
+        row[f"Max {label}"] = round(max(series), 2) if series else ""
+    return row
 
 
 def stat(metrics, key, field="mean", status="successful"):
@@ -88,7 +139,7 @@ def describe_strategy(strategy):
     return kind, level if level is not None else ""
 
 
-def summarise(path, timestamp=""):
+def summarise(path, timestamp="", samples=()):
     """把一份 guidellm JSON 轉成多列 dict，一個併發等級一列。"""
     with open(path, encoding="utf-8") as handle:
         data = json.load(handle)
@@ -109,13 +160,17 @@ def summarise(path, timestamp=""):
         # duration 已經是「扣掉 warmup 之後」的量測區間（warmup_duration 落在 start_time 之前），
         # 而 token / request 總數同樣只涵蓋量測區間，所以兩者相除才是對得起來的吞吐量。
         duration = benchmark.get("duration", 0.0) or 0.0
+        # 監控是整輪連續取樣的，這裡用每個併發等級自己的起訖時間切窗，
+        # 各列才會對應到自己那一段的資源用量（warmup 已經落在 start_time 之前）。
+        start = benchmark.get("start_time")
+        end = benchmark.get("end_time")
         successful = totals.get("successful", 0)
         input_tokens = stat(metrics, "prompt_token_count", "total_sum")
         output_tokens = stat(metrics, "output_token_count", "total_sum")
         total_tokens = stat(metrics, "total_token_count", "total_sum")
         per_sec = (lambda value: value / duration) if duration > 0 else (lambda value: 0.0)
 
-        rows.append({
+        row = {
             "Timestamp": timestamp,
             "Run": run,
             "Model": model,
@@ -144,7 +199,12 @@ def summarise(path, timestamp=""):
             "P99 ITL (ms)": round(stat(metrics, "inter_token_latency_ms", "p99"), 2),
             # request_latency 是秒，其餘延遲指標都是毫秒，這裡統一成毫秒。
             "Median E2EL Latency (ms)": round(stat(metrics, "request_latency", "median") * 1000, 2),
-        })
+        }
+        if samples and start is not None and end is not None:
+            row.update(monitor_stats(samples, start, end))
+        else:
+            row.update({column: "" for column in MONITOR_COLUMNS})
+        rows.append(row)
     return rows
 
 
@@ -173,6 +233,11 @@ def print_text(rows, stream):
         print(f"\n{' Latency Metrics ':-^48}", file=stream)
         for key in TEXT_LATENCY:
             print(f"{key + ':':<33}{row[key]}", file=stream)
+        # 沒有取樣資料的那幾輪就不印這一段，版面維持跟以前一樣。
+        if any(row.get(key, "") != "" for key in TEXT_RESOURCE):
+            print(f"\n{' Resource Usage ':-^48}", file=stream)
+            for key in TEXT_RESOURCE:
+                print(f"{key + ':':<33}{row[key]}", file=stream)
         print("=" * 48 + "\n", file=stream)
 
 
@@ -184,12 +249,17 @@ def main():
     parser.add_argument("-t", "--timestamp", default="", help="這一輪的時間戳記，寫進 Timestamp 欄位")
     parser.add_argument("--append", action="store_true",
                         help="把結果接在既有 CSV 後面（沿用原檔的表頭），而不是覆寫")
+    parser.add_argument("-m", "--monitor",
+                        help=f"benchmark-monitor.sh 的取樣 CSV；預設抓結果資料夾裡的 {MONITOR_FILENAME}")
     args = parser.parse_args()
 
     rows = []
     for path in args.paths:
         for result_file in find_result_files(path):
-            rows.extend(summarise(result_file, args.timestamp))
+            # 沒指定 -m 就找同一個資料夾裡的取樣檔；找不到就只是資源欄留空。
+            monitor_path = args.monitor or os.path.join(
+                os.path.dirname(os.path.abspath(result_file)), MONITOR_FILENAME)
+            rows.extend(summarise(result_file, args.timestamp, load_monitor(monitor_path)))
 
     if not rows:
         sys.exit("No benchmarks found in the given results.")

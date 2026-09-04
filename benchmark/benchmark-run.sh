@@ -36,10 +36,36 @@ timestamp="$(date +%Y%m%d-%H%M%S)"
 run_dir="${result_dir}/${timestamp}"
 mkdir -p "${run_dir}"
 marker="$(mktemp)"
+
+# 資源監控：跟 benchmark 同步取樣 CPU / GPU / dRAM / vRAM / 功耗，寫在這一輪的資料夾裡。
+# GPU 若在另一台機器（跑 vLLM 的那台），設 MONITOR_SSH=user@gpu-host 就會改成遠端取樣。
+monitor_script="$(dirname "$0")/benchmark-monitor.sh"
+monitor_csv="${run_dir}/system-monitor.csv"
+monitor_pid=""
+
+stop_monitor() {
+    [[ -n "${monitor_pid}" ]] || return 0
+    # 遠端取樣時本地砍掉的是 ssh，遠端那圈迴圈會在下一次寫入時因 SIGPIPE 跟著結束。
+    kill "${monitor_pid}" 2>/dev/null || true
+    wait "${monitor_pid}" 2>/dev/null || true
+    monitor_pid=""
+}
+
 # 中途失敗時把空的時間戳資料夾收掉（rmdir 只刪得掉空目錄，有結果就會留著）。
-trap 'rm -f "${marker}"; rmdir "${run_dir}" 2>/dev/null || true' EXIT
+trap 'stop_monitor; rm -f "${marker}"; rmdir "${run_dir}" 2>/dev/null || true' EXIT
+
+if [[ -f "${monitor_script}" ]]; then
+    # 用 bash 明確叫起來，clone 後執行權限沒帶到也照樣跑得動。
+    bash "${monitor_script}" -i "${MONITOR_INTERVAL:-2}" ${MONITOR_SSH:+-s "${MONITOR_SSH}"} "${monitor_csv}" &
+    monitor_pid=$!
+else
+    echo "Monitor script not found, skipping resource sampling: ${monitor_script}" >&2
+fi
 
 guidellm run --config "${yaml_config}" "${@:2}"
+
+# 先停取樣再整理，summary 才讀得到完整的一份 CSV。
+stop_monitor
 
 find "${result_dir}" -maxdepth 1 -type f -newer "${marker}" ! -name summary.csv \
     -exec mv -t "${run_dir}/" {} +

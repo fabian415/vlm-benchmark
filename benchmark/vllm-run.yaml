@@ -15,11 +15,7 @@ gpu-memory-utilization: 0.5
 
 # 單一請求可用的最大 context 長度（prompt + 生成，單位為 token）。
 # 不設定的話會沿用模型 config 的上限，Qwen3-VL 系列是 262144 (256K)，
-# 光是「保證能服務一筆滿長度請求」就需要 28 GiB KV cache，啟動時會直接
-# 報 "To serve at least one request with the model's max seq len ..." 而失敗。
-# 本 benchmark 的圖片已在 client 端縮到最長邊 512px（約數百個 image token），
-# 加上文字 prompt 與輸出也遠低於 32K，因此設 32768 綽綽有餘，
-# 對應的 KV cache 需求約 3.5 GiB。
+# 設 32768 對應的 KV cache 需求約 3.5 GiB。
 # 若之後要拉高併發（streams 到數百），可再往下調到 8192 換取更多併發空間。
 max-model-len: 131072
 

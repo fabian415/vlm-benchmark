@@ -3,7 +3,7 @@ spec:
     kind: openai_http
     target: http://172.22.13.110:8000
     # 必須與 GPU 主機上 `vllm serve <MODEL_TAG>` 的名稱完全一致。
-    model: Qwen/Qwen3-VL-2B-Instruct
+    model: RedHatAI/Qwen3.8-27B-INT4
     # VLM 的圖片一律走 chat/completions 的 multimodal content 格式。
     # 這是 openai_http 的預設值，寫出來只是為了明示。
     request_format: /v1/chat/completions
@@ -20,15 +20,18 @@ spec:
 
   profile:
     kind: concurrent
-    streams: [1, 5, 10]
-    #streams: [1, 50, 100, 300, 500]
+    streams: [1, 5, 10, 50, 100]
+    # streams: [1, 50, 100, 300, 500]
     # vLLM 第一批請求會吃到一次性冷啟動（CUDA graph / kernel 預熱）。
-    # 前一輪 streams: 10 的頭 10 筆 TTFT 全是 ~3123ms，之後穩定在 ~30ms，
-    # 佔了 50 筆樣本的 20%，把 mean TTFT 推到 588ms、p95 推到 3125ms。
-    # 這段時間的請求照跑，但不列入統計。
     # 結構為 {percent, value, mode}。
+    # mode 可選 duration / requests / prefer_duration / prefer_requests / both。
+    # 這裡用 requests：純以筆數界定，每個併發等級各跳過前、後 100 筆。
     warmup:
-      percent: 0.15
+      percent: 0.1
+      mode: prefer_duration
+    cooldown:
+      percent: 0.1
+      mode: prefer_duration
 
   # ⚠️ data 是一個「清單」。同時列出多個來源時 guidellm 會把它們一起載入並
   #    逐列配對，任何一個來源讀不到檔案就會整列被丟棄。
@@ -88,7 +91,7 @@ spec:
     # prefix cache。設成跟 max_requests 一模一樣，代表三個併發等級各自完整
     # 跑過同一組 1000 張圖、每張剛好一次，工作量完全對齊。
     # （若擔心有請求重試造成繞回，可留一點餘裕改成 1200。）
-    samples: 1000
+    samples: 10000
     # 預設 shuffle: false + seed 42，確保每次跑到的是同一批圖，前後可比較。
     num_workers: 0
 
@@ -98,9 +101,9 @@ spec:
     #        tok/s = 該回合總 token ÷ 該回合實際耗時
     #    代價是每個等級的耗時不同（併發越低跑越久），這是刻意的。
     - kind: max_requests
-      count: 100
+      count: 1200
     - kind: over_saturation
-      mode: enforce
+      mode: monitor
       # 視覺 prefill 本來就慢，門檻拉高避免誤判過載而提前中止。
       # 另外注意內建預設 min_seconds: 30 —— 回合要跑超過 30 秒這個偵測才會啟用，
       # 前一輪 streams: 10 只跑了 12.7 秒，等於整段完全沒生效。
