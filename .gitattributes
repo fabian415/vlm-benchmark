@@ -1,0 +1,26 @@
+# 這個 repo 的腳本是拿到 Linux 上直接執行的，換行必須是 LF。
+# 沒有這個檔案時，Windows 端的 CRLF 會原封不動被 commit 進 blob，
+# 到 Linux 上跑 ./prepare-sharegpt4video.py 就會噴：
+#     /usr/bin/env: ‘python3\r’: No such file or directory
+# 因為 shebang 變成了 "#!/usr/bin/env python3\r"，env 真的去找 python3\r。
+#
+# eol=lf 會同時作用在兩邊：commit 進去的 blob 是 LF，checkout 出來的
+# 工作區檔案也是 LF（覆蓋掉 core.autocrlf=true 的行為）。所以就算是用
+# scp / 共用資料夾直接把檔案複製過去，也不會再帶著 CRLF 過去。
+*.py    text eol=lf
+*.sh    text eol=lf
+*.yaml  text eol=lf
+*.yml   text eol=lf
+*.md    text eol=lf
+*.html  text eol=lf
+.gitattributes text eol=lf
+.gitignore     text eol=lf
+
+# 二進位檔：絕對不能做換行轉換，轉了就壞。
+*.xlsx  binary
+*.pptx  binary
+*.png   binary
+*.jpg   binary
+*.zip   binary
+*.tgz   binary
+*.mp4   binary

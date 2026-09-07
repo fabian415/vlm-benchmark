@@ -141,6 +141,7 @@ seed: 0
 # 讓各併發等級的工作量真正對齊。
 limit-mm-per-prompt:
   image: 1
+  video: 1
 
 # 覆寫多模態前處理器的設定，例如 Qwen-VL 的動態解析度上下限。
 # 這裡設的是「伺服器端」的第二道限制；benchmark-run-vlm.yaml 已在 client 端

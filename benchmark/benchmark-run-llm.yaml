@@ -2,13 +2,13 @@ spec:
   backend:
     kind: openai_http
     target: http://172.22.13.110:8000
-    model: RedHatAI/Qwen3.8-27B-INT4
+    model: Qwen/Qwen3-VL-2B-Instruct
     request_format: /v1/chat/completions
     # ⚠️ 必設。不設的話模型可能陷入退化性重複迴圈，一路生到 context 上限
     #    （前一輪實測有請求吐出 32677 tokens、單筆吃掉 260 秒），
     #    整份統計的 mean 與吞吐量會全部被那一兩筆汙染。
     #    封頂 256 後單筆最長約 30ms + 256×6ms ≈ 1.6s，各併發等級才可比。
-    max_tokens: 512
+    max_tokens: 1024
     extras:
       # body 內容會被 merge 進 HTTP request body，用來帶 sampling 參數。
       body:
@@ -16,18 +16,17 @@ spec:
         repetition_penalty: 1.05
   profile:
     kind: concurrent
-    streams: [1, 5, 10, 50, 100]
-    # streams: [1, 50, 100, 300, 500]
+    streams: [1, 5, 10, 50, 75, 100, 200]
     # vLLM 第一批請求會吃到一次性冷啟動（CUDA graph / kernel 預熱）。
     # 結構為 {percent, value, mode}。
     # mode 可選 duration / requests / prefer_duration / prefer_requests / both。
     # 這裡用 requests：純以筆數界定，每個併發等級各跳過前、後 100 筆。
     warmup:
-      percent: 0.1
-      mode: prefer_duration
+      value: 200
+      mode: requests
     cooldown:
-      percent: 0.1
-      mode: prefer_duration
+      value: 200
+      mode: requests
   # ⚠️ data 是一個「清單」。同時列出多個來源時 guidellm 會把它們一起載入並
   #    逐列配對，任何一個來源讀不到檔案就會整列被丟棄。
   #    以下兩個方案「只能啟用一個」，切換時務必把另一個完整註解掉，
@@ -93,7 +92,7 @@ spec:
     #        tok/s = 該回合總 token ÷ 該回合實際耗時
     #    代價是每個等級的耗時不同（併發越低跑越久），這是刻意的。
     - kind: max_requests
-      count: 1200
+      count: 1400
     - kind: over_saturation
       mode: monitor
       # ShareGPT 的提問 median 只有 79 字元，prefill 很輕、TTFT 本來就低，

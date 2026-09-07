@@ -12,8 +12,15 @@ fi
 
 # install system packages
 # python3-venv is required by the huggingface cli installer (ensurepip)
+# ffmpeg + unzip are only needed for the video dataset (benchmark-run-vlm.yaml
+# plan C): unzip extracts the ShareGPT4Video zips, ffmpeg is what
+# prepare-sharegpt4video.py uses to cut every clip down to the same
+# seconds/resolution/fps. guidellm's encode_video base64s the file verbatim
+# with no resize or frame-sampling options, so unless the clips are trimmed
+# up front each request carries a wildly different payload and the concurrency
+# levels stop being comparable.
 sudo apt update
-sudo apt install -y curl jq python3-venv
+sudo apt install -y curl jq python3-venv ffmpeg unzip
 
 # install uv
 if ! command -v uv >/dev/null 2>&1; then
