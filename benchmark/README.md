@@ -40,3 +40,22 @@ MONITOR_INTERVAL=5 ./benchmark-run.sh LLM        # 改成 5 秒取樣一次
 ./benchmark-monitor.sh -i 2 results/probe.csv    # 不跑 benchmark，單獨監控
 ./benchmark-monitor.sh -h                        # 其餘選項（指定 GPU、輸出到 stdout）
 ```
+
+# Goodput（SLO 達成率）
+guidellm 本身沒有 vllm bench serve 那種 `--goodput` 指標，`benchmark-run.sh` 會在有給
+`GOODPUT` 環境變數時，讓 `benchmark-summary.py` 從逐請求資料多算幾欄「同時滿足所有門檻
+的請求佔比」，直接併進 `summary.csv`（`Goodput thresholds` / `Goodput total requests` /
+`Good requests` / `Goodput ratio (%)` / `Goodput throughput (req/s)`）。沒帶這個變數就
+跳過，這幾欄留空，其餘欄位跟以前一樣——同一份 `summary.csv` 裡有沒有帶門檻的幾輪可以混著 append。
+
+門檻語法比照 vllm bench serve 的 `--goodput`（單位 ms，可只給其中幾個）：
+```cmd=
+GOODPUT="ttft:2000 tpot:100" ./benchmark-run.sh VLM
+GOODPUT="ttft:2000 tpot:100 e2el:5000" ./benchmark-run.sh LLM
+```
+
+獨立用法（直接對已有的結果資料夾算，併進既有的 summary.csv）：
+```cmd=
+./benchmark-summary.py results/20260902-153045 --goodput "ttft:2000 tpot:100" \
+    -t 20260902-153045 --append -o results/summary.csv
+```

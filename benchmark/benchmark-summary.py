@@ -7,10 +7,15 @@ guidellm 自己輸出的 vlm.csv 有兩層表頭、上百個欄位，不適合�
 同一輪如果有 benchmark-monitor.sh 的取樣檔（結果資料夾裡的 system-monitor.csv），
 會依每個併發等級的起訖時間切窗，把 CPU / GPU / dRAM / vRAM / 功耗的平均值與最大值一起寫進去。
 
+給了 --goodput 門檻，還會多算 goodput（同時滿足所有門檻的請求佔比；guidellm 本身沒有
+這個指標，是從逐請求資料另外算的，語法比照 vllm bench serve 的 --goodput）。沒給就
+留空——欄位還是在，只是值是空的，這樣同一份 summary.csv 有沒有帶門檻的幾輪都能混著 append。
+
 USAGE:
     benchmark-summary.py results
     benchmark-summary.py vlm-results-v2 vlm-results-v3 -o compare.csv
     benchmark-summary.py results/20260902-153045 -t 20260902-153045 --append -o results/summary.csv
+    benchmark-summary.py results/20260902-153045 --goodput "ttft:2000 tpot:100" -o results/summary.csv
 """
 
 import argparse
@@ -62,11 +67,28 @@ MONITOR_METRICS = [
 MONITOR_COLUMNS = [f"{agg} {label}" for _, label in MONITOR_METRICS for agg in ("Avg", "Max")]
 MONITOR_FILENAME = "system-monitor.csv"
 
-COLUMNS += MONITOR_COLUMNS
+# 門檻名稱 -> 從單一 request 物件取出對應延遲（毫秒）的函式。
+# tpot 用 inter_token_latency_ms（不含 TTFT 的逐 token 間隔），不是 time_per_output_token_ms
+# （那個把 TTFT 攤進去了）——這樣才對得上 vLLM bench serve 的 --goodput tpot 定義。
+GOODPUT_METRIC_GETTERS = {
+    "ttft": lambda r: r.get("time_to_first_token_ms"),
+    "tpot": lambda r: r.get("inter_token_latency_ms"),
+    "e2el": lambda r: (r.get("request_latency") or 0) * 1000,
+}
+GOODPUT_COLUMNS = [
+    "Goodput thresholds",
+    "Goodput total requests",
+    "Good requests",
+    "Goodput ratio (%)",
+    "Goodput throughput (req/s)",
+]
+
+COLUMNS += GOODPUT_COLUMNS + MONITOR_COLUMNS
 
 # 文字區塊裡要印出來的欄位（識別欄不印，改放在標題列）。
 TEXT_THROUGHPUT = COLUMNS[5:13]
 TEXT_LATENCY = COLUMNS[13:26]
+TEXT_GOODPUT = GOODPUT_COLUMNS
 TEXT_RESOURCE = MONITOR_COLUMNS
 
 
@@ -127,6 +149,63 @@ def stat(metrics, key, field="mean", status="successful"):
     return node.get(field, 0.0) or 0.0
 
 
+def parse_goodput_thresholds(spec):
+    """把 "ttft:2000 tpot:100" 這種字串解析成 {"ttft": 2000.0, "tpot": 100.0}。"""
+    thresholds = {}
+    for token in spec.split():
+        if ":" not in token:
+            sys.exit(f"Invalid --goodput entry (expected metric:ms): {token}")
+        metric, _, value = token.partition(":")
+        if metric not in GOODPUT_METRIC_GETTERS:
+            sys.exit(f"Unknown goodput metric '{metric}', expected one of: {', '.join(GOODPUT_METRIC_GETTERS)}")
+        try:
+            thresholds[metric] = float(value)
+        except ValueError:
+            sys.exit(f"Invalid threshold value in --goodput entry: {token}")
+    if not thresholds:
+        sys.exit("--goodput given but no metric:ms pairs found")
+    return thresholds
+
+
+def is_good_request(request, thresholds):
+    """檢查單一請求是否同時滿足所有門檻；缺欄位（不該發生，但保守起見）一律視為不合格。"""
+    for metric, limit in thresholds.items():
+        value = GOODPUT_METRIC_GETTERS[metric](request)
+        if value is None or value > limit:
+            return False
+    return True
+
+
+def goodput_stats(benchmark, thresholds, window_start, window_end, duration):
+    """算這個併發等級的 goodput；沒給門檻就整組留空。"""
+    if thresholds is None:
+        return {column: "" for column in GOODPUT_COLUMNS}
+
+    total = benchmark.get("metrics", {}).get("request_totals", {}).get("total") or 0
+
+    # benchmark["requests"] 是整輪原始清單，連 warmup/cooldown 那段也在裡面；metrics
+    # （含上面的 request_totals）只算量測區間。這裡的過濾用跟 guidellm 自己（schemas/
+    # accumulator.py 的 get_within_range）同一套「區間重疊」判斷，不是「起訖都落在窗內」：
+    #   request_end_time >= window_start  and  request_start_time <= window_end
+    # 併發 > 1 時常有請求跨在量測窗邊界上，若要求起訖都落在窗內，併發越高漏掉的跨界請求
+    # 越多，算出來的分母會跟 guidellm 自己的 request_totals 對不上。
+    successful = [
+        request for request in benchmark.get("requests", {}).get("successful", [])
+        if window_start is None
+        or (request.get("request_end_time", 0) >= window_start
+            and request.get("request_start_time", 0) <= window_end)
+    ]
+    good = sum(1 for request in successful if is_good_request(request, thresholds))
+
+    return {
+        "Goodput thresholds": " ".join(f"{metric}:{limit:g}" for metric, limit in thresholds.items()),
+        "Goodput total requests": total,
+        "Good requests": good,
+        "Goodput ratio (%)": round(100 * good / total, 2) if total else 0.0,
+        "Goodput throughput (req/s)": round(good / duration, 2) if duration > 0 else 0.0,
+    }
+
+
 def describe_strategy(strategy):
     """回傳 (顯示用字串, 併發數)。"""
     kind = strategy.get("type_", "unknown")
@@ -139,7 +218,7 @@ def describe_strategy(strategy):
     return kind, level if level is not None else ""
 
 
-def summarise(path, timestamp="", samples=()):
+def summarise(path, timestamp="", samples=(), thresholds=None):
     """把一份 guidellm JSON 轉成多列 dict，一個併發等級一列。"""
     with open(path, encoding="utf-8") as handle:
         data = json.load(handle)
@@ -200,6 +279,7 @@ def summarise(path, timestamp="", samples=()):
             # request_latency 是秒，其餘延遲指標都是毫秒，這裡統一成毫秒。
             "Median E2EL Latency (ms)": round(stat(metrics, "request_latency", "median") * 1000, 2),
         }
+        row.update(goodput_stats(benchmark, thresholds, start, end, duration))
         if samples and start is not None and end is not None:
             row.update(monitor_stats(samples, start, end))
         else:
@@ -233,6 +313,11 @@ def print_text(rows, stream):
         print(f"\n{' Latency Metrics ':-^48}", file=stream)
         for key in TEXT_LATENCY:
             print(f"{key + ':':<33}{row[key]}", file=stream)
+        # 沒帶 --goodput 的那幾輪就不印這一段，版面維持跟以前一樣。
+        if any(row.get(key, "") != "" for key in TEXT_GOODPUT):
+            print(f"\n{' Goodput ':-^48}", file=stream)
+            for key in TEXT_GOODPUT:
+                print(f"{key + ':':<33}{row[key]}", file=stream)
         # 沒有取樣資料的那幾輪就不印這一段，版面維持跟以前一樣。
         if any(row.get(key, "") != "" for key in TEXT_RESOURCE):
             print(f"\n{' Resource Usage ':-^48}", file=stream)
@@ -251,7 +336,12 @@ def main():
                         help="把結果接在既有 CSV 後面（沿用原檔的表頭），而不是覆寫")
     parser.add_argument("-m", "--monitor",
                         help=f"benchmark-monitor.sh 的取樣 CSV；預設抓結果資料夾裡的 {MONITOR_FILENAME}")
+    parser.add_argument("--goodput",
+                        help='goodput 門檻，格式比照 vllm bench serve："ttft:2000 tpot:100 e2el:5000"'
+                             '（單位 ms，可只給其中幾個）；沒給就不算，goodput 欄位留空')
     args = parser.parse_args()
+
+    thresholds = parse_goodput_thresholds(args.goodput) if args.goodput else None
 
     rows = []
     for path in args.paths:
@@ -259,7 +349,7 @@ def main():
             # 沒指定 -m 就找同一個資料夾裡的取樣檔；找不到就只是資源欄留空。
             monitor_path = args.monitor or os.path.join(
                 os.path.dirname(os.path.abspath(result_file)), MONITOR_FILENAME)
-            rows.extend(summarise(result_file, args.timestamp, load_monitor(monitor_path)))
+            rows.extend(summarise(result_file, args.timestamp, load_monitor(monitor_path), thresholds))
 
     if not rows:
         sys.exit("No benchmarks found in the given results.")

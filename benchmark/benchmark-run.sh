@@ -72,6 +72,11 @@ find "${result_dir}" -maxdepth 1 -type f -newer "${marker}" ! -name summary.csv 
 
 # guidellm 自己的 CSV 是兩層表頭、上百欄，另外整理一份一列一個併發等級的摘要，
 # 並以 Timestamp 欄位標記這一輪，append 到共用的 summary.csv。
+# 有給 GOODPUT 門檻（語法比照 vllm bench serve 的 --goodput，例如
+# GOODPUT="ttft:2000 tpot:100" ./benchmark-run.sh VLM）就順便算 goodput 欄位；
+# 沒帶這個變數就跳過，goodput 那幾欄留空，其餘欄位跟以前一樣。
+goodput_args=()
+[[ -n "${GOODPUT:-}" ]] && goodput_args=(--goodput "${GOODPUT}")
 python "$(dirname "$0")/benchmark-summary.py" "${run_dir}" \
-    --timestamp "${timestamp}" --append -o "${result_dir}/summary.csv"
+    --timestamp "${timestamp}" --append -o "${result_dir}/summary.csv" "${goodput_args[@]}"
 
